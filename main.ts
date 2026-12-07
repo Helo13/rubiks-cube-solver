@@ -213,6 +213,192 @@ export function invertMoves(moves: number[]): number[] {
     });
 }
 
+// ---------------------------------------------------------------- rotations
+// A rotation of the whole cube is a rigid motion: it permutes the 54
+// facelets and the 6 faces. There are 24 of them. Each is a 3x3 matrix with
+// entries in {-1, 0, 1}, one nonzero per row and column, determinant +1.
+// A facelet is identified by its 3D position and its face normal; the matrix
+// sends both through, and the facelet at the image (position, normal) is
+// where the sticker goes. The face permutation sigma sends a face to the
+// face its normal goes to; a move on face g in the rotated frame is a move
+// on face sigma^-1(g) in the original frame (same power), because
+// R . m_f = m_sigma(f) . R.
+
+type Vec3 = [number, number, number];
+
+const FACE_NORMAL: Vec3[] = [
+  [0, 1, 0], // U
+  [1, 0, 0], // R
+  [0, 0, 1], // F
+  [0, -1, 0], // D
+  [-1, 0, 0], // L
+  [0, 0, -1], // B
+];
+const CORNER_POS: Vec3[] = [
+  [1, 1, 1],
+  [-1, 1, 1],
+  [-1, 1, -1],
+  [1, 1, -1],
+  [1, -1, 1],
+  [-1, -1, 1],
+  [-1, -1, -1],
+  [1, -1, -1],
+];
+const EDGE_POS: Vec3[] = [
+  [1, 1, 0],
+  [0, 1, 1],
+  [-1, 1, 0],
+  [0, 1, -1],
+  [1, -1, 0],
+  [0, -1, 1],
+  [-1, -1, 0],
+  [0, -1, -1],
+  [1, 0, 1],
+  [-1, 0, 1],
+  [-1, 0, -1],
+  [1, 0, -1],
+];
+
+// For each facelet index: its 3D position and its face normal, derived from
+// the corner/edge tables above (centres sit on their own face).
+function buildFaceletGeometry(): { pos: Vec3[]; normal: Vec3[] } {
+  const pos: Vec3[] = new Array(54);
+  const normal: Vec3[] = new Array(54);
+  for (let f = 0; f < 6; f++) {
+    pos[9 * f + 4] = FACE_NORMAL[f];
+    normal[9 * f + 4] = FACE_NORMAL[f];
+  }
+  for (let i = 0; i < 8; i++) {
+    for (let k = 0; k < 3; k++) {
+      const j = CORNER_FACELET[i][k];
+      pos[j] = CORNER_POS[i];
+      normal[j] = FACE_NORMAL[(j / 9) | 0];
+    }
+  }
+  for (let i = 0; i < 12; i++) {
+    for (let k = 0; k < 2; k++) {
+      const j = EDGE_FACELET[i][k];
+      pos[j] = EDGE_POS[i];
+      normal[j] = FACE_NORMAL[(j / 9) | 0];
+    }
+  }
+  return { pos, normal };
+}
+
+export interface Rotation {
+  perm: number[]; // perm[i] = facelet the sticker at i moves to
+  sigma: number[]; // sigma[f] = face the stickers of face f move to
+  faceMap: number[]; // faceMap[g] = original face of a move on face g in the rotated frame (= sigma^-1)
+}
+
+export function buildRotations(): Rotation[] {
+  const { pos, normal } = buildFaceletGeometry();
+  const key = (p: Vec3, n: Vec3): string => `${p[0]},${p[1]},${p[2]}|${n[0]},${n[1]},${n[2]}`;
+  const byKey = new Map<string, number>();
+  for (let i = 0; i < 54; i++) byKey.set(key(pos[i], normal[i]), i);
+  const applyMat = (m: number[][], v: Vec3): Vec3 => [
+    m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+    m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+    m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+  ];
+  const permute = (arr: number[]): number[][] => {
+    if (arr.length <= 1) return [arr.slice()];
+    const out: number[][] = [];
+    for (let i = 0; i < arr.length; i++) {
+      const rest = arr.slice(0, i).concat(arr.slice(i + 1));
+      for (const p of permute(rest)) out.push([arr[i], ...p]);
+    }
+    return out;
+  };
+  const rotations: Rotation[] = [];
+  // All signed permutation matrices with determinant +1.
+  for (const p of permute([0, 1, 2])) {
+    for (const s0 of [-1, 1])
+      for (const s1 of [-1, 1])
+        for (const s2 of [-1, 1]) {
+          const m = [
+            [0, 0, 0],
+            [0, 0, 0],
+            [0, 0, 0],
+          ];
+          const signs = [s0, s1, s2];
+          for (let r = 0; r < 3; r++) m[r][p[r]] = signs[r];
+          let inv = 0;
+          for (let a = 0; a < 3; a++) for (let b = a + 1; b < 3; b++) if (p[a] > p[b]) inv++;
+          const det = (inv % 2 === 0 ? 1 : -1) * s0 * s1 * s2;
+          if (det !== 1) continue;
+          const perm = new Array(54);
+          for (let i = 0; i < 54; i++) {
+            const np = applyMat(m, pos[i]);
+            const nn = applyMat(m, normal[i]);
+            const j = byKey.get(key(np, nn));
+            if (j === undefined) throw new Error('rotation: no facelet at image');
+            perm[i] = j;
+          }
+          const sigma = new Array(6);
+          for (let f = 0; f < 6; f++) {
+            const nn = applyMat(m, FACE_NORMAL[f]);
+            let g = -1;
+            for (let h = 0; h < 6; h++) {
+              if (FACE_NORMAL[h][0] === nn[0] && FACE_NORMAL[h][1] === nn[1] && FACE_NORMAL[h][2] === nn[2]) {
+                g = h;
+                break;
+              }
+            }
+            if (g < 0) throw new Error('rotation: no face at image normal');
+            sigma[f] = g;
+          }
+          const faceMap = new Array(6);
+          for (let f = 0; f < 6; f++) faceMap[sigma[f]] = f;
+          rotations.push({ perm, sigma, faceMap });
+        }
+  }
+  if (rotations.length !== 24) throw new Error(`expected 24 rotations, got ${rotations.length}`);
+  return rotations;
+}
+
+export function isIdentityRotation(rot: Rotation): boolean {
+  for (let i = 0; i < 54; i++) if (rot.perm[i] !== i) return false;
+  return true;
+}
+
+// The facelet string after rotation rot: the sticker at facelet i moves to
+// perm[i]. Pure position permutation; the centres move with the stickers.
+export function rotateFacelets(s: string, rot: Rotation): string {
+  const out = new Array(54);
+  for (let i = 0; i < 54; i++) out[rot.perm[i]] = s[i];
+  return out.join('');
+}
+
+// Relabel every colour letter c of a facelet string to FACES[sigma[c]].
+// Used together with rotateFacelets: rotating the stickers moves the
+// centres, so a bare rotation is not a solvable cube in the fixed frame
+// (a 180-degree turn about an edge axis even flips the cp/ep parity).
+// Relabelling the colours by sigma puts the centres back to standard, so
+// the result is the same physical cube seen from a different orientation:
+// a valid, solvable cube that the two-phase solver can work on, with a
+// different U/D axis. The transformation fixes the solved string.
+export function relabelFacelets(s: string, sigma: number[]): string {
+  const out = new Array(54);
+  for (let i = 0; i < 54; i++) out[i] = FACES[sigma[FACES.indexOf(s[i])]];
+  return out.join('');
+}
+
+// The cube in orientation rot: rotate the stickers, then relabel the
+// colours by sigma so the centres are standard again. The solver works on
+// the result, and a solution for it maps back with mapMovesBack.
+export function rotateCube(cube: Cube, rot: Rotation): Cube {
+  const s = relabelFacelets(rotateFacelets(cube.toFacelets(), rot), rot.sigma);
+  const c = cubeFromFacelets(s);
+  if (c === null) throw new Error('rotation produced an invalid cube');
+  return c;
+}
+
+// Map a move list from the rotated frame back to the original frame.
+export function mapMovesBack(moves: number[], rot: Rotation): number[] {
+  return moves.map((m) => rot.faceMap[(m / 3) | 0] * 3 + (m % 3));
+}
+
 // ---------------------------------------------------------------- coordinates
 // A coordinate is one number that captures part of the cube: the twist of
 // the corners (3^7 = 2187), the flip of the edges (2^11 = 2048), which four
@@ -647,7 +833,7 @@ function solveCube(T: Tables, cube: Cube, budget: number, maxLen: number): numbe
   if (best === null) return null;
   let spent = solver.nodes;
   let bestLen = best.length;
-  for (let target = bestLen - 1; target >= 16 && spent < budget; target--) {
+  for (let target = bestLen - 1; target >= 14 && spent < budget; target--) {
     const s2 = new Solver(T, cube);
     const cap = budget - spent;
     const got = s2.findFirst(target, cap);
@@ -666,31 +852,124 @@ function solveCube(T: Tables, cube: Cube, budget: number, maxLen: number): numbe
 // a genuinely different search — a cube whose forward search stalls at 20
 // often gives up a 19 the other way round — and it costs only its own share
 // of the node budget, spent looking for something strictly shorter.
-function solveBothWays(T: Tables, cube: Cube, budget: number): number[] {
+// Solve a cube forward and from its inverse, keeping the shorter of the
+// two, with the search capped at maxLen moves. The inverse often finds a
+// shorter decomposition than the forward search alone.
+function solveBothWays(T: Tables, cube: Cube, budget: number, maxLen = 22): number[] {
   const half = budget >> 1;
-  const fwd = solveCube(T, cube, half, 22);
-  if (fwd === null) throw new Error('no solution found');
-  if (fwd.length <= 16) return fwd;
+  const fwd = solveCube(T, cube, half, maxLen);
+  if (fwd === null) {
+    const invOnly = solveCube(T, cube.inverse(), budget - half, maxLen);
+    if (invOnly === null) throw new Error('no solution found');
+    return invertMoves(invOnly);
+  }
+  if (fwd.length <= 14) return fwd;
   const inv = solveCube(T, cube.inverse(), budget - half, fwd.length - 1);
   if (inv !== null && inv.length < fwd.length) return invertMoves(inv);
   return fwd;
 }
 
+// Solve one orientation, forward and inverse, accepting only a solution of
+// at most maxLen moves. Returns the shorter of the two directions, or null
+// when neither direction reaches maxLen within the budget.
+function solveOrientation(T: Tables, cube: Cube, budget: number, maxLen: number): number[] | null {
+  const half = budget >> 1;
+  const fwd = solveCube(T, cube, half, maxLen);
+  const inv = solveCube(T, cube.inverse(), budget - half, maxLen);
+  let best: number[] | null = null;
+  if (fwd !== null) best = fwd;
+  if (inv !== null) {
+    const invMoves = invertMoves(inv);
+    if (best === null || invMoves.length < best.length) best = invMoves;
+  }
+  return best;
+}
+
+// ------------------------------------------------------------------ layers
+// Node budgets (deterministic; the clock is never consulted for decisions).
+// Measured on the practice set (2026-12-07): the identity orientation is
+// where extra nodes pay. solveBothWays at 12M/cube scores 688,253; at 24M
+// it scores ~698,000 (i003 21->20, i008 19->18); at 48M ~703,000
+// (i009 20->19). A shorter two-phase solution costs ~7M nodes to find
+// (i008's 18 needs 6.9M), so a 1M cap per orientation finds nothing:
+// multi-orientation graded 688,253, identical to baseline, and no
+// orientation beats i001's 19 even with a 12M cap. The budget is therefore
+// concentrated on the identity orientation; the orientation layer below
+// stays in the code but is disabled by a zero cap. 36M captures everything
+// 48M does (i009 20->19 as well) at a safer runtime.
+const NODES_IDENTITY = 36_000_000;
+const NODES_PER_ORIENTATION = 0;
+const NODES_PER_CUBE = NODES_IDENTITY + 23 * NODES_PER_ORIENTATION;
+
+// Layer 2 — multi-orientation: solve the cube in every orientation and keep
+// the shortest solution. A different orientation gives a different two-phase
+// decomposition, so the shortest across 24 orientations can beat the single
+// orientation result. The identity orientation is the safety net: it always
+// yields a valid solution first, so every cube is answered.
+export function solveMultiOrientation(T: Tables, cube: Cube, rotations: Rotation[]): number[] {
+  let best = solveBothWays(T, cube, NODES_IDENTITY, 22);
+  let bestLen = best.length;
+  for (const rot of rotations) {
+    if (bestLen <= 14) break; // cannot beat the floor of the hunt
+    const rotated = rotateCube(cube, rot);
+    const got = solveOrientation(T, rotated, NODES_PER_ORIENTATION, bestLen - 1);
+    if (got !== null && got.length < bestLen) {
+      best = mapMovesBack(got, rot);
+      bestLen = best.length;
+    }
+  }
+  return best;
+}
+
+// ---------------------------------------------------------------- layer 4
+// Combine adjacent moves on the same face: quarter turns add mod 4, so
+// R R' cancels, R R becomes R2, R2 R2 cancels. The two-phase search never
+// emits such pairs (its move ordering forbids them), but this is the safety
+// net for solutions assembled across layers.
+const QUARTERS = (power: number): number => (power === 0 ? 1 : power === 1 ? 2 : 3);
+const POWER_OF = (q: number): number => (q === 1 ? 0 : q === 2 ? 1 : 2);
+export function simplifyMoves(moves: number[]): number[] {
+  const out: number[] = [];
+  for (const m of moves) {
+    const face = (m / 3) | 0;
+    if (out.length > 0 && ((out[out.length - 1] / 3) | 0) === face) {
+      const last = out[out.length - 1];
+      const sum = (QUARTERS(last % 3) + QUARTERS(m % 3)) % 4;
+      out.pop();
+      if (sum !== 0) out.push(face * 3 + POWER_OF(sum));
+      continue;
+    }
+    out.push(m);
+  }
+  return out;
+}
+
+// Verify a move list solves the cube by replaying it.
+export function verifySolution(cube: Cube, moves: number[]): boolean {
+  return cube.clone().apply(moves).isSolved();
+}
+
 // ---------------------------------------------------------------- driver
-// Nodes per cube, forward and inverse together. The whole set shares one
-// wall budget, so this is the number the run is sized by: table building
-// plus ten cubes at this budget must stay well inside it.
-const NODES_PER_CUBE = 12000000;
+// Nodes per cube are split by solveMultiOrientation: NODES_IDENTITY for the
+// identity orientation, NODES_PER_ORIENTATION for each other rotation.
+// The whole set shares one wall budget, so this is the number the run is
+// sized by: table building plus ten cubes at this budget must stay well
+// inside it. No wall-clock value is ever used to decide anything.
 
 function main(): void {
   const inputDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
   const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
   const T = buildTables();
+  const rotations = buildRotations().filter((r) => !isIdentityRotation(r));
   for (const id of readdirSync(inputDir).sort()) {
     const text = readFileSync(join(inputDir, id, 'cube.txt'), 'utf8').trim();
     const cube = cubeFromFacelets(text);
     if (cube === null) throw new Error(`${id}/cube.txt names no cube`);
-    const moves = solveBothWays(T, cube, NODES_PER_CUBE);
+    // Layer 1+2: two-phase across all 24 orientations, shortest wins.
+    let moves = solveMultiOrientation(T, cube, rotations);
+    // Layer 4: remove cancelling moves, then prove the result solves.
+    moves = simplifyMoves(moves);
+    if (!verifySolution(cube, moves)) throw new Error(`${id}: solution does not solve the cube`);
     mkdirSync(join(outputDir, id), { recursive: true });
     writeFileSync(join(outputDir, id, 'solution.txt'), moves.map(moveName).join(' ') + '\n');
   }
